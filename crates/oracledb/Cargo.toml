@@ -91,7 +91,10 @@ chrono = { version = "0.4", optional = true, default-features = false, features 
 # change is required.
 futures-core = { version = "0.3", default-features = false }
 oracledb-derive = { path = "../oracledb-derive", version = "0.9.1", optional = true }
-oracledb-protocol = { path = "../oracledb-protocol", version = "0.9.1" }
+# The driver keeps the pure-Rust O5LOGON and wallet crypto (the `rustcrypto`
+# provider); a host that must run every primitive in its own module depends on
+# oracledb-protocol directly with the feature off and injects a provider.
+oracledb-protocol = { path = "../oracledb-protocol", version = "0.9.1", features = ["rustcrypto"] }
 rust_decimal = { version = "1", optional = true, default-features = false, features = ["std"] }
 rustls.workspace = true
 rustls-native-certs.workspace = true

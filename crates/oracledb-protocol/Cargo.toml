@@ -37,26 +37,46 @@ cassette = []
 # the microbench (benches/utf8_validate.rs) shows the win is meaningful only for
 # wide text (VARCHAR2(2000)+); short VARCHAR2(40) cells see little to no gain.
 simd-decode = ["dep:simdutf8"]
+# The pure-Rust RustCrypto crypto provider (`crypto::rustcrypto::RustCrypto`) and
+# the provider-less entry points that use it (`crypto::generate_verifier`,
+# `tls::wallet::parse_ewallet_pem`, ...). OFF by default: without it this crate
+# links no cipher, hash, MAC, KDF or RNG crate at all, and every caller injects
+# a `crypto::CryptoProvider` through the `*_with` entry points (a host that must
+# run all cryptography inside its own, possibly FIPS-validated, module).
+rustcrypto = [
+    "dep:aes",
+    "dep:cbc",
+    "dep:des",
+    "dep:hmac",
+    "dep:md-5",
+    "dep:pbkdf2",
+    "dep:rand",
+    "dep:sha1",
+    "dep:sha2",
+]
 
 [dependencies]
-aes.workspace = true
 hex.workspace = true
-md-5.workspace = true
-pbkdf2.workspace = true
-rand.workspace = true
 rustls-pki-types = { workspace = true, features = ["std"] }
 serde.workspace = true
-sha1.workspace = true
-sha2.workspace = true
 thiserror.workspace = true
+# The RustCrypto provider (feature `rustcrypto` only): O5LOGON (AES-256-CBC,
+# PBKDF2-HMAC-SHA512, SHA-512, SHA-1, MD5, OsRng) and the wallet readers
+# (AES-CBC, 3DES-CBC, PBKDF2-HMAC-SHA1/SHA256, HMAC-SHA1, SHA-1).
+aes = { workspace = true, optional = true }
+cbc = { workspace = true, optional = true }
+des = { workspace = true, optional = true }
+hmac = { workspace = true, optional = true }
+md-5 = { workspace = true, optional = true }
+pbkdf2 = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
+sha1 = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
 # Wallet readers (PKCS#12 `ewallet.p12`, encrypted-PKCS#8 `ewallet.pem`,
-# `cwallet.sso`): sans-I/O ASN.1 + symmetric crypto, all RustCrypto
-# (`#![forbid(unsafe_code)]`-clean). The `pem` feature of `der` supplies the
-# RFC 7468 decoder for the ENCRYPTED PRIVATE KEY PEM block.
-cbc.workspace = true
-des.workspace = true
+# `cwallet.sso`): sans-I/O ASN.1 (`#![forbid(unsafe_code)]`-clean); their
+# symmetric crypto is the injected provider's. The `pem` feature of `der`
+# supplies the RFC 7468 decoder for the ENCRYPTED PRIVATE KEY PEM block.
 der = { workspace = true, features = ["pem"] }
-hmac.workspace = true
 # SIMD-accelerated UTF-8 validation for the borrowed fetch text path (gated by
 # the `simd-decode` feature). Its `unsafe` SIMD intrinsics are encapsulated
 # inside the crate; we only call its safe `basic::from_utf8` API, so this crate

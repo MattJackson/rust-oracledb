@@ -19,7 +19,7 @@ libfuzzer-sys = "0.4"
 
 [dependencies.oracledb-protocol]
 path = ".."
-features = ["experimental"]
+features = ["experimental", "rustcrypto"]
 
 # cargo-fuzz builds these with sanitizers; libFuzzer is the engine.
 [[bin]]

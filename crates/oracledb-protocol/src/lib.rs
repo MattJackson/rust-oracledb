@@ -92,6 +92,10 @@ pub enum ProtocolError {
     InvalidAesKey,
     #[error("invalid server authentication response")]
     InvalidServerResponse,
+    /// The caller's crypto provider refused or failed a primitive
+    /// ([`crypto::CryptoProvider`]); the provider's text is kept as-is.
+    #[error(transparent)]
+    Crypto(#[from] crypto::CryptoError),
     // The next three mirror python-oracledb error numbers DPY-8000, DPY-8001
     // and DPY-4041 so a Python-facing layer can map them one-to-one.
     // "exeeds" reproduces the reference's spelling (errors.py ERR_VALUE_TOO_LARGE).

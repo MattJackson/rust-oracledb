@@ -32,6 +32,7 @@
 //! Operators whose wallet hits an unsupported branch should convert it to
 //! `ewallet.pem` (fully supported, see [`super::wallet`]).
 
+use crate::crypto::CryptoProvider;
 use crate::tls::wallet::{ensure_wallet_size, WalletContents, WalletError};
 
 /// Outer SSO container magic (`{0xA1, 0xF8, 0x4E}`), from go-ora.
@@ -43,18 +44,16 @@ const SSO_AES_IV: [u8; 16] = [
 
 mod imp {
     use super::{SSO_AES_IV, SSO_MAGIC};
+    use crate::crypto::{BlockCipher, CryptoProvider, HashAlg};
     use crate::tls::wallet::{WalletContents, WalletError};
-    use aes::cipher::{BlockDecryptMut, KeyIvInit};
-    use hmac::{Hmac, Mac};
-    use sha1::Sha1;
-
-    type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
-    type HmacSha1 = Hmac<Sha1>;
 
     /// Decrypt the outer SSO container's auto-login password (the `num3 == 6`
     /// AES-128-CBC branch). Returns the password used to unlock the inner
     /// PKCS#12 plus the offset where the PKCS#12 begins.
-    pub(super) fn decode_outer(data: &[u8]) -> Result<(Vec<u8>, usize), WalletError> {
+    pub(super) fn decode_outer(
+        provider: &dyn CryptoProvider,
+        data: &[u8],
+    ) -> Result<(Vec<u8>, usize), WalletError> {
         if data.len() < 13 {
             return Err(WalletError::Sso("file too short for SSO header".into()));
         }
@@ -105,12 +104,11 @@ mod imp {
                     .ok_or_else(|| WalletError::Sso("truncated SSO password block".into()))?
                     .to_vec();
                 index = password_end;
-                let dec = Aes128CbcDec::new(&key.into(), &SSO_AES_IV.into());
+                buf = decrypt_cbc_nopad(provider, &key, &buf)
+                    .map_err(|e| WalletError::Sso(format!("SSO AES decrypt: {e}")))?;
                 // The password block length is a multiple of the AES block; the
                 // go-ora reference does not strip padding here — the raw
                 // decrypted bytes become the PKCS#12 password.
-                decrypt_cbc_nopad(dec, &mut buf)
-                    .map_err(|e| WalletError::Sso(format!("SSO AES decrypt: {e}")))?;
                 buf
             }
             5 => {
@@ -133,7 +131,7 @@ mod imp {
         };
 
         if auto_login_local {
-            password = derive_auto_login_local(&password)?;
+            password = derive_auto_login_local(provider, &password)?;
         }
 
         Ok((password, index))
@@ -142,14 +140,18 @@ mod imp {
     /// Re-derive the auto-login-local password (magic version 8): HMAC-SHA1 of
     /// the decrypted password keyed by `hostname + username`, byte-mapped into
     /// `[1, 127]`, first 16 bytes. Faithful to go-ora.
-    fn derive_auto_login_local(password: &[u8]) -> Result<Vec<u8>, WalletError> {
+    fn derive_auto_login_local(
+        provider: &dyn CryptoProvider,
+        password: &[u8],
+    ) -> Result<Vec<u8>, WalletError> {
         let mut hostname = hostname_short();
         let user = current_user();
         hostname.push_str(&user);
-        let mut mac = <HmacSha1 as Mac>::new_from_slice(hostname.as_bytes())
-            .map_err(|e| WalletError::Sso(format!("hmac init: {e}")))?;
-        mac.update(password);
-        let mut temp = mac.finalize().into_bytes().to_vec();
+        let mut mac = [0u8; 20];
+        provider
+            .hmac(HashAlg::Sha1, hostname.as_bytes(), &[password], &mut mac)
+            .map_err(|e| WalletError::Sso(format!("hmac: {e}")))?;
+        let mut temp = mac.to_vec();
         for b in &mut temp {
             // (b + 128) % 128 % 127 + 1
             *b = ((((u16::from(*b) + 128) % 128) % 127) as u8) + 1;
@@ -179,21 +181,37 @@ mod imp {
             .unwrap_or_default()
     }
 
-    /// CBC decrypt in place with NO padding removal (caller-controlled).
-    fn decrypt_cbc_nopad(dec: Aes128CbcDec, buf: &mut [u8]) -> Result<(), String> {
-        use aes::cipher::block_padding::NoPadding;
-        let len = buf.len();
-        dec.decrypt_padded_mut::<NoPadding>(&mut buf[..len])
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+    /// AES-128-CBC decrypt under the fixed SSO IV with NO padding removal
+    /// (caller-controlled). A block that is not whole AES blocks keeps the
+    /// `cipher` crate's `UnpadError` text it always had.
+    fn decrypt_cbc_nopad(
+        provider: &dyn CryptoProvider,
+        key: &[u8; 16],
+        buf: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        if !buf.len().is_multiple_of(16) {
+            return Err("Unpad Error".to_string());
+        }
+        if buf.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(buf.len());
+        provider
+            .cbc_decrypt(BlockCipher::Aes128, key, &SSO_AES_IV, buf, &mut out)
+            .map_err(|e| e.to_string())?;
+        if out.len() != buf.len() {
+            return Err("provider output length".to_string());
+        }
+        Ok(out)
     }
 
     /// Parse the inner PKCS#12 (PFX) and extract the cert chain + private key.
     pub(super) fn parse_pkcs12(
+        provider: &dyn CryptoProvider,
         data: &[u8],
         password: &[u8],
     ) -> Result<WalletContents, WalletError> {
-        crate::tls::pfx::parse_pfx(data, password)
+        crate::tls::pfx::parse_pfx(provider, data, password)
     }
 }
 
@@ -202,15 +220,35 @@ mod imp {
 /// # Errors
 /// Returns [`WalletError::Sso`] for outer-container parse / unsupported-branch
 /// failures and [`WalletError::Pkcs12`] for inner PKCS#12 failures.
+#[cfg(feature = "rustcrypto")]
 pub fn parse_cwallet_sso(data: &[u8]) -> Result<WalletContents, WalletError> {
+    parse_cwallet_sso_with(&crate::crypto::rustcrypto::RustCrypto, data)
+}
+
+/// Parse a `cwallet.sso` byte buffer into [`WalletContents`], every
+/// cryptographic primitive (AES-128-CBC, HMAC-SHA1, and the inner PKCS#12's
+/// PBKDF2 / AES / 3DES / SHA-1) asked of `provider`.
+///
+/// # Errors
+/// As [`parse_cwallet_sso`].
+pub fn parse_cwallet_sso_with(
+    provider: &dyn CryptoProvider,
+    data: &[u8],
+) -> Result<WalletContents, WalletError> {
     ensure_wallet_size(data.len())?;
-    let (password, pkcs12_offset) = imp::decode_outer(data)?;
-    imp::parse_pkcs12(&data[pkcs12_offset..], &password)
+    let (password, pkcs12_offset) = imp::decode_outer(provider, data)?;
+    imp::parse_pkcs12(provider, &data[pkcs12_offset..], &password)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::provider::Unreachable;
+
+    fn parse_cwallet_sso(data: &[u8]) -> Result<WalletContents, WalletError> {
+        // Every case here is refused before any crypto runs.
+        parse_cwallet_sso_with(&Unreachable, data)
+    }
 
     #[test]
     fn rejects_bad_magic() {

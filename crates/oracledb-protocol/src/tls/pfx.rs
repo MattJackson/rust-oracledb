@@ -14,6 +14,7 @@
 //!
 //! Ported from go-ora `v3/configurations/wallet.go` + `wallet_algo.go`.
 
+use crate::crypto::{BlockCipher, CryptoProvider, HashAlg};
 use crate::tls::wallet::{WalletContents, WalletError};
 use der::asn1::ObjectIdentifier;
 use der::{Decode, Reader, SliceReader, Tag};
@@ -53,6 +54,7 @@ fn p12(msg: impl Into<String>) -> WalletError {
 /// emit. Anything else (scrypt, legacy PBES1, 3DES/RC2) returns a typed
 /// [`WalletError::KeyDecrypt`] naming the unsupported OID.
 pub(super) fn decrypt_encrypted_private_key_info(
+    provider: &dyn CryptoProvider,
     der_bytes: &[u8],
     password: &[u8],
 ) -> Result<Vec<u8>, WalletError> {
@@ -74,14 +76,14 @@ pub(super) fn decrypt_encrypted_private_key_info(
             "EncryptedPrivateKeyInfo: expected AlgorithmIdentifier".to_string(),
         ));
     }
-    let (key, iv) = derive_pbes2_params(alg_body, password).map_err(map_err)?;
+    let (key, iv) = derive_pbes2_params(provider, alg_body, password).map_err(map_err)?;
     let (ct_tag, ct) = read_tlv(&mut epki).map_err(map_err)?;
     if ct_tag != Tag::OctetString {
         return Err(WalletError::KeyDecrypt(
             "EncryptedPrivateKeyInfo: expected encrypted OCTET STRING".to_string(),
         ));
     }
-    aes_cbc_decrypt(&key, &iv, ct).map_err(|e| match e {
+    aes_cbc_decrypt(provider, &key, &iv, ct).map_err(|e| match e {
         // A padding failure after a successful parse almost always means the
         // password is wrong; say so instead of leaking a bare crypto error.
         WalletError::Pkcs12(msg) => WalletError::KeyDecrypt(format!(
@@ -111,7 +113,11 @@ fn into_seq<'a>(bytes: &'a [u8]) -> Result<SliceReader<'a>, WalletError> {
 }
 
 /// Top-level entry: parse a PFX and extract certs + key.
-pub(super) fn parse_pfx(data: &[u8], password: &[u8]) -> Result<WalletContents, WalletError> {
+pub(super) fn parse_pfx(
+    provider: &dyn CryptoProvider,
+    data: &[u8],
+    password: &[u8],
+) -> Result<WalletContents, WalletError> {
     let mut root = into_seq(data)?;
     // PFX ::= SEQUENCE { version INTEGER, authSafe ContentInfo, macData OPTIONAL }
     let (tag, pfx_body) = read_tlv(&mut root)?;
@@ -153,7 +159,7 @@ pub(super) fn parse_pfx(data: &[u8], password: &[u8]) -> Result<WalletContents, 
             // unwrap the explicit [0]
             let mut ctx = into_seq(content_bytes)?;
             if ct == OID_ENCRYPTED_DATA {
-                let dec = decrypt_encrypted_data(&mut ctx, password)?;
+                let dec = decrypt_encrypted_data(provider, &mut ctx, password)?;
                 decrypted_safe_contents = dec;
             } else if ct == OID_DATA {
                 // plain data: OCTET STRING wrapping SafeContents
@@ -167,10 +173,10 @@ pub(super) fn parse_pfx(data: &[u8], password: &[u8]) -> Result<WalletContents, 
 
     let mut contents = WalletContents::default();
     if !decrypted_safe_contents.is_empty() {
-        read_safe_contents(&decrypted_safe_contents, password, &mut contents)?;
+        read_safe_contents(provider, &decrypted_safe_contents, password, &mut contents)?;
     }
     for sc in &plain_safe_contents {
-        read_safe_contents(sc, password, &mut contents)?;
+        read_safe_contents(provider, sc, password, &mut contents)?;
     }
 
     if contents.ca_certificates.is_empty() && contents.client_cert_chain.is_empty() {
@@ -216,6 +222,7 @@ fn read_content_info_data<'a>(
 ///   contentType OID, contentEncryptionAlgorithm AlgorithmIdentifier,
 ///   encryptedContent [0] IMPLICIT OCTET STRING }
 fn decrypt_encrypted_data(
+    provider: &dyn CryptoProvider,
     ctx: &mut SliceReader<'_>,
     password: &[u8],
 ) -> Result<Vec<u8>, WalletError> {
@@ -239,14 +246,14 @@ fn decrypt_encrypted_data(
     if tag != Tag::Sequence {
         return Err(p12("EncryptionAlgorithm: expected SEQUENCE"));
     }
-    let material = derive_content_encryption(alg_body, password)?;
+    let material = derive_content_encryption(provider, alg_body, password)?;
 
     // encryptedContent [0] IMPLICIT OCTET STRING
     let (ctag, enc_content) = read_tlv(&mut eci)?;
     if !ctag.is_context_specific() {
         return Err(p12("encryptedContent: expected [0] IMPLICIT"));
     }
-    decrypt_ciphertext(material, enc_content)
+    decrypt_ciphertext(provider, material, enc_content)
 }
 
 #[derive(Clone, Copy)]
@@ -262,15 +269,22 @@ struct DerivedEncryption {
 }
 
 /// CBC-decrypt `ct` with the derived key/IV, dispatching on the content cipher.
-fn decrypt_ciphertext(material: DerivedEncryption, ct: &[u8]) -> Result<Vec<u8>, WalletError> {
+fn decrypt_ciphertext(
+    provider: &dyn CryptoProvider,
+    material: DerivedEncryption,
+    ct: &[u8],
+) -> Result<Vec<u8>, WalletError> {
     match material.cipher {
-        ContentCipher::AesCbc => aes_cbc_decrypt(&material.key, &material.iv, ct),
-        ContentCipher::TripleDesCbc => des_ede3_cbc_decrypt(&material.key, &material.iv, ct),
+        ContentCipher::AesCbc => aes_cbc_decrypt(provider, &material.key, &material.iv, ct),
+        ContentCipher::TripleDesCbc => {
+            des_ede3_cbc_decrypt(provider, &material.key, &material.iv, ct)
+        }
     }
 }
 
 /// Parse a content-encryption `AlgorithmIdentifier` and derive key + IV.
 fn derive_content_encryption(
+    provider: &dyn CryptoProvider,
     alg_body: &[u8],
     password: &[u8],
 ) -> Result<DerivedEncryption, WalletError> {
@@ -278,7 +292,7 @@ fn derive_content_encryption(
     let algo = read_oid(&mut alg)?;
     let oid = algo.to_string();
     if oid == OID_PBES2 {
-        let (key, iv) = derive_pbes2_params(alg_body, password)?;
+        let (key, iv) = derive_pbes2_params(provider, alg_body, password)?;
         return Ok(DerivedEncryption {
             key,
             iv,
@@ -290,7 +304,7 @@ fn derive_content_encryption(
         if tag != Tag::Sequence {
             return Err(p12("PKCS#12 PBE params: expected SEQUENCE"));
         }
-        let (key, iv) = derive_pkcs12_pbe_sha1_3des(password, params)?;
+        let (key, iv) = derive_pkcs12_pbe_sha1_3des(provider, password, params)?;
         return Ok(DerivedEncryption {
             key,
             iv,
@@ -308,6 +322,7 @@ fn derive_content_encryption(
 ///
 /// algId.algorithm == PBES2; params ::= SEQUENCE { keyDerivationFunc, encScheme }.
 fn derive_pbes2_params(
+    provider: &dyn CryptoProvider,
     alg_body: &[u8],
     password: &[u8],
 ) -> Result<(Vec<u8>, Vec<u8>), WalletError> {
@@ -412,7 +427,7 @@ fn derive_pbes2_params(
         Some(specified) => specified,
         None => derived_key_len,
     };
-    let key = pbkdf2_derive(password, salt, iterations, key_len, prf)?;
+    let key = pbkdf2_derive(provider, password, salt, iterations, key_len, prf)?;
     Ok((key, iv.to_vec()))
 }
 
@@ -433,13 +448,13 @@ const MAX_PBKDF2_KEY_LEN: usize = 1024;
 const MAX_PBKDF2_ITERATIONS: u64 = 10_000_000;
 
 fn pbkdf2_derive(
+    provider: &dyn CryptoProvider,
     password: &[u8],
     salt: &[u8],
     iterations: u64,
     key_len: usize,
     prf: PrfHash,
 ) -> Result<Vec<u8>, WalletError> {
-    use hmac::Hmac;
     if key_len > MAX_PBKDF2_KEY_LEN {
         return Err(p12(format!(
             "PBKDF2 keyLength {key_len} exceeds maximum {MAX_PBKDF2_KEY_LEN}"
@@ -453,56 +468,91 @@ fn pbkdf2_derive(
     let iters =
         u32::try_from(iterations).map_err(|_| p12("PBKDF2 iteration count exceeds u32 range"))?;
     let mut out = vec![0u8; key_len];
-    match prf {
-        PrfHash::Sha1 => {
-            pbkdf2::pbkdf2::<Hmac<sha1::Sha1>>(password, salt, iters, &mut out).unwrap_or_default();
-        }
-        PrfHash::Sha256 => {
-            pbkdf2::pbkdf2::<Hmac<sha2::Sha256>>(password, salt, iters, &mut out)
-                .unwrap_or_default();
-        }
-    }
+    let alg = match prf {
+        PrfHash::Sha1 => HashAlg::Sha1,
+        PrfHash::Sha256 => HashAlg::Sha256,
+    };
+    provider
+        .pbkdf2_hmac(alg, password, salt, iters, &mut out)
+        .map_err(|e| p12(format!("PBKDF2: {e}")))?;
     Ok(out)
 }
 
-fn aes_cbc_decrypt(key: &[u8], iv: &[u8], ct: &[u8]) -> Result<Vec<u8>, WalletError> {
-    use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
-    let mut buf = ct.to_vec();
-    macro_rules! run {
-        ($aes:ty) => {{
-            type Dec = cbc::Decryptor<$aes>;
-            let dec = Dec::new_from_slices(key, iv).map_err(|e| p12(format!("AES init: {e}")))?;
-            let pt = dec
-                .decrypt_padded_mut::<Pkcs7>(&mut buf)
-                .map_err(|e| p12(format!("AES decrypt/unpad: {e}")))?;
-            Ok(pt.to_vec())
-        }};
+/// The text a failed unpad (or a ciphertext that is not whole blocks) has
+/// always carried here: the `cipher` crate's `UnpadError` display.
+const UNPAD_ERROR: &str = "Unpad Error";
+
+/// Strips PKCS#7 padding from a whole-block plaintext: the last byte `n` must
+/// be `1..=block` and the last `n` bytes must all equal `n`.
+fn pkcs7_unpad(mut plain: Vec<u8>, block: usize) -> Option<Vec<u8>> {
+    let n = usize::from(*plain.last()?);
+    if n == 0 || n > block || n > plain.len() {
+        return None;
     }
-    match key.len() {
-        16 => run!(aes::Aes128),
-        24 => run!(aes::Aes192),
-        32 => run!(aes::Aes256),
-        n => Err(p12(format!("bad AES key length {n}"))),
+    let keep = plain.len() - n;
+    if plain[keep..].iter().any(|&b| usize::from(b) != n) {
+        return None;
     }
+    plain.truncate(keep);
+    Some(plain)
+}
+
+/// CBC decrypt through the provider, then PKCS#7 unpad. `label` names the
+/// cipher in errors ("AES", "3DES").
+fn cbc_decrypt_unpad(
+    provider: &dyn CryptoProvider,
+    cipher: BlockCipher,
+    label: &str,
+    key: &[u8],
+    iv: &[u8],
+    ct: &[u8],
+) -> Result<Vec<u8>, WalletError> {
+    let block = cipher.block_len();
+    if ct.is_empty() || !ct.len().is_multiple_of(block) {
+        return Err(p12(format!("{label} decrypt/unpad: {UNPAD_ERROR}")));
+    }
+    let mut plain = Vec::with_capacity(ct.len());
+    provider
+        .cbc_decrypt(cipher, key, iv, ct, &mut plain)
+        .map_err(|e| p12(format!("{label} decrypt/unpad: {e}")))?;
+    if plain.len() != ct.len() {
+        return Err(p12(format!(
+            "{label} decrypt/unpad: provider output length"
+        )));
+    }
+    pkcs7_unpad(plain, block).ok_or_else(|| p12(format!("{label} decrypt/unpad: {UNPAD_ERROR}")))
+}
+
+fn aes_cbc_decrypt(
+    provider: &dyn CryptoProvider,
+    key: &[u8],
+    iv: &[u8],
+    ct: &[u8],
+) -> Result<Vec<u8>, WalletError> {
+    let Some(cipher) = BlockCipher::aes_for_key_len(key.len()) else {
+        return Err(p12(format!("bad AES key length {}", key.len())));
+    };
+    if iv.len() != cipher.block_len() {
+        return Err(p12("AES init: Invalid Length"));
+    }
+    cbc_decrypt_unpad(provider, cipher, "AES", key, iv, ct)
 }
 
 /// 3DES-EDE (three-key) CBC decrypt with PKCS#7 unpadding — the cipher behind
 /// PKCS#12 `pbeWithSHAAnd3-KeyTripleDES-CBC`. Key is 24 bytes, IV 8 bytes.
-fn des_ede3_cbc_decrypt(key: &[u8], iv: &[u8], ct: &[u8]) -> Result<Vec<u8>, WalletError> {
-    use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
+fn des_ede3_cbc_decrypt(
+    provider: &dyn CryptoProvider,
+    key: &[u8],
+    iv: &[u8],
+    ct: &[u8],
+) -> Result<Vec<u8>, WalletError> {
     if key.len() != 24 {
         return Err(p12(format!("bad 3DES key length {}", key.len())));
     }
     if iv.len() != 8 {
         return Err(p12(format!("3DES IV must be 8 bytes, got {}", iv.len())));
     }
-    type Dec = cbc::Decryptor<des::TdesEde3>;
-    let mut buf = ct.to_vec();
-    let dec = Dec::new_from_slices(key, iv).map_err(|e| p12(format!("3DES init: {e}")))?;
-    let pt = dec
-        .decrypt_padded_mut::<Pkcs7>(&mut buf)
-        .map_err(|e| p12(format!("3DES decrypt/unpad: {e}")))?;
-    Ok(pt.to_vec())
+    cbc_decrypt_unpad(provider, BlockCipher::TdesEde3, "3DES", key, iv, ct)
 }
 
 /// Derive the 24-byte 3DES key + 8-byte IV for PKCS#12
@@ -512,6 +562,7 @@ fn des_ede3_cbc_decrypt(key: &[u8], iv: &[u8], ct: &[u8]) -> Result<Vec<u8>, Wal
 /// The KDF is RFC 7292 Appendix B (SHA-1): the key uses diversifier ID = 1 and
 /// the IV uses ID = 2 over the same password/salt/iteration inputs.
 fn derive_pkcs12_pbe_sha1_3des(
+    provider: &dyn CryptoProvider,
     password: &[u8],
     params: &[u8],
 ) -> Result<(Vec<u8>, Vec<u8>), WalletError> {
@@ -531,8 +582,8 @@ fn derive_pkcs12_pbe_sha1_3des(
     // PKCS#12 keys the KDF off a BMPString password (UTF-16BE + NUL terminator),
     // not the raw bytes PBES2/PBKDF2 use.
     let bmp = password_to_bmp(password)?;
-    let key = pkcs12_kdf(PKCS12_ID_KEY, &bmp, salt, iterations, 24)?;
-    let iv = pkcs12_kdf(PKCS12_ID_IV, &bmp, salt, iterations, 8)?;
+    let key = pkcs12_kdf(provider, PKCS12_ID_KEY, &bmp, salt, iterations, 24)?;
+    let iv = pkcs12_kdf(provider, PKCS12_ID_IV, &bmp, salt, iterations, 8)?;
     Ok((key, iv))
 }
 
@@ -561,13 +612,13 @@ fn password_to_bmp(password: &[u8]) -> Result<Vec<u8>, WalletError> {
 /// 64-byte block). Produces `n` output bytes for diversifier `id` from the
 /// BMPString `password`, `salt` and `iterations`.
 fn pkcs12_kdf(
+    provider: &dyn CryptoProvider,
     id: u8,
     password: &[u8],
     salt: &[u8],
     iterations: u64,
     n: usize,
 ) -> Result<Vec<u8>, WalletError> {
-    use sha1::{Digest, Sha1};
     const U: usize = 20;
     const V: usize = 64;
     if iterations > MAX_PKCS12_ITERATIONS {
@@ -586,16 +637,16 @@ fn pkcs12_kdf(
     let mut out = Vec::with_capacity(blocks * U);
     for _ in 0..blocks {
         // A = H^iterations(D || I).
-        let mut a = {
-            let mut h = Sha1::new();
-            h.update(d);
-            h.update(&i_buf);
-            h.finalize()
+        let sha1 = |parts: &[&[u8]], out: &mut [u8; U]| {
+            provider
+                .digest(HashAlg::Sha1, parts, out)
+                .map_err(|e| p12(format!("PKCS#12 KDF: {e}")))
         };
+        let mut a = [0u8; U];
+        sha1(&[&d[..], &i_buf[..]], &mut a)?;
         for _ in 1..iterations {
-            let mut h = Sha1::new();
-            h.update(a);
-            a = h.finalize();
+            let prev = a;
+            sha1(&[&prev[..]], &mut a)?;
         }
         // B = expand(A, v); then I_j = (I_j + B + 1) mod 2^(8v) for each block.
         let b = pkcs12_expand(&a, V);
@@ -638,6 +689,7 @@ fn pkcs12_add_block(block: &mut [u8], b: &[u8]) {
 ///
 /// SafeBag ::= SEQUENCE { bagId OID, bagValue [0] EXPLICIT, bagAttributes OPTIONAL }
 fn read_safe_contents(
+    provider: &dyn CryptoProvider,
     data: &[u8],
     password: &[u8],
     out: &mut WalletContents,
@@ -681,12 +733,12 @@ fn read_safe_contents(
                 if alg_tag != Tag::Sequence {
                     return Err(p12("shrouded key: expected AlgorithmIdentifier"));
                 }
-                let material = derive_content_encryption(alg_body, password)?;
+                let material = derive_content_encryption(provider, alg_body, password)?;
                 let (ct_tag, ct) = read_tlv(&mut epki)?;
                 if ct_tag != Tag::OctetString {
                     return Err(p12("shrouded key: expected encrypted OCTET STRING"));
                 }
-                let pkcs8 = decrypt_ciphertext(material, ct)?;
+                let pkcs8 = decrypt_ciphertext(provider, material, ct)?;
                 out.client_private_key = Some(pkcs8);
             }
             OID_CERT_BAG => {
@@ -726,18 +778,27 @@ fn be_uint(bytes: &[u8]) -> Result<u64, WalletError> {
     Ok(v)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "rustcrypto"))]
 mod tests {
     use super::*;
+    use crate::crypto::rustcrypto::RustCrypto;
 
     // Regression (bead rust-oracledb-exz): a malicious wallet declaring a huge
     // PBKDF2 keyLength must be rejected, never allocated. Before the bound,
     // `vec![0u8; key_len]` with key_len up to u64::MAX caused OOM/DoS.
     #[test]
     fn pbkdf2_rejects_oversized_key_len_instead_of_allocating() {
-        let huge = pbkdf2_derive(b"pw", b"saltsalt", 1000, usize::MAX, PrfHash::Sha256);
+        let huge = pbkdf2_derive(
+            &RustCrypto,
+            b"pw",
+            b"saltsalt",
+            1000,
+            usize::MAX,
+            PrfHash::Sha256,
+        );
         assert!(huge.is_err(), "oversized key_len must error, not allocate");
         let over = pbkdf2_derive(
+            &RustCrypto,
             b"pw",
             b"saltsalt",
             1000,
@@ -746,16 +807,45 @@ mod tests {
         );
         assert!(over.is_err(), "key_len just past the cap must error");
         // A real AES-256 key length still derives successfully.
-        let ok = pbkdf2_derive(b"pw", b"saltsalt", 1000, 32, PrfHash::Sha256);
+        let ok = pbkdf2_derive(&RustCrypto, b"pw", b"saltsalt", 1000, 32, PrfHash::Sha256);
         assert!(ok.is_ok() && ok.unwrap().len() == 32);
     }
 
     #[test]
     fn pbkdf2_rejects_hostile_iteration_counts_without_working_them() {
         for iterations in [0, MAX_PBKDF2_ITERATIONS + 1, u64::MAX] {
-            let err = pbkdf2_derive(b"pw", b"saltsalt", iterations, 32, PrfHash::Sha256)
-                .expect_err("hostile PBKDF2 work factor must be rejected");
+            let err = pbkdf2_derive(
+                &RustCrypto,
+                b"pw",
+                b"saltsalt",
+                iterations,
+                32,
+                PrfHash::Sha256,
+            )
+            .expect_err("hostile PBKDF2 work factor must be rejected");
             assert!(matches!(err, WalletError::Pkcs12(_)));
         }
+    }
+}
+
+#[cfg(test)]
+mod unpad_tests {
+    use super::pkcs7_unpad;
+
+    #[test]
+    fn pkcs7_unpad_matches_the_block_padding_rules() {
+        let mut block = vec![0xAAu8; 12];
+        block.extend_from_slice(&[4, 4, 4, 4]);
+        assert_eq!(pkcs7_unpad(block, 16), Some(vec![0xAAu8; 12]));
+        assert_eq!(pkcs7_unpad(vec![16u8; 16], 16), Some(Vec::new()));
+        // Zero, over-long and inconsistent padding are refused.
+        assert_eq!(pkcs7_unpad(vec![0u8; 16], 16), None);
+        assert_eq!(pkcs7_unpad(vec![17u8; 16], 16), None);
+        let mut bad = vec![0xAAu8; 13];
+        bad.extend_from_slice(&[3, 2, 3]);
+        assert_eq!(pkcs7_unpad(bad, 16), None);
+        assert_eq!(pkcs7_unpad(Vec::new(), 16), None);
+        // 3DES blocks are 8 bytes: a pad of 9 is refused there.
+        assert_eq!(pkcs7_unpad(vec![9u8; 16], 8), None);
     }
 }

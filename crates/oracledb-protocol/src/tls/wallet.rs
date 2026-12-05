@@ -29,6 +29,8 @@ use std::path::{Path, PathBuf};
 use rustls_pki_types::pem::{self as pki_pem, SectionKind};
 use rustls_pki_types::CertificateDer;
 
+use crate::crypto::CryptoProvider;
+
 /// File name of the PEM wallet (python-oracledb `PEM_WALLET_FILE_NAME`).
 pub const PEM_WALLET_FILE_NAME: &str = "ewallet.pem";
 /// File name of the standalone PKCS#12 wallet.
@@ -331,7 +333,21 @@ pub fn sso_wallet_path(dir: &Path) -> PathBuf {
 /// Returns [`WalletError::Pem`] on malformed PEM,
 /// [`WalletError::NoCertificates`] if no certificate blocks are found, and the
 /// encrypted-key errors described above.
+#[cfg(feature = "rustcrypto")]
 pub fn parse_ewallet_pem(
+    pem: &[u8],
+    wallet_password: Option<&str>,
+) -> Result<WalletContents, WalletError> {
+    parse_ewallet_pem_with(&crate::crypto::rustcrypto::RustCrypto, pem, wallet_password)
+}
+
+/// [`parse_ewallet_pem`] with the encrypted-key decryption (PBKDF2, AES-CBC)
+/// asked of `provider`.
+///
+/// # Errors
+/// As [`parse_ewallet_pem`].
+pub fn parse_ewallet_pem_with(
+    provider: &dyn CryptoProvider,
     pem: &[u8],
     wallet_password: Option<&str>,
 ) -> Result<WalletContents, WalletError> {
@@ -389,7 +405,7 @@ pub fn parse_ewallet_pem(
             // and surface its error directly (never silently degrade to a
             // verify-only wallet).
             let block = &encrypted_blocks[0];
-            keys.push(decrypt_encrypted_pem_key(block, password)?);
+            keys.push(decrypt_encrypted_pem_key(provider, block, password)?);
         }
     }
 
@@ -421,7 +437,25 @@ pub fn parse_ewallet_pem(
 /// (Oracle PKCS#12 wallets are always password-protected), and
 /// [`WalletError::Pkcs12`] on parse/decrypt failure (including a wrong
 /// password).
+#[cfg(feature = "rustcrypto")]
 pub fn parse_ewallet_p12(
+    data: &[u8],
+    wallet_password: Option<&str>,
+) -> Result<WalletContents, WalletError> {
+    parse_ewallet_p12_with(
+        &crate::crypto::rustcrypto::RustCrypto,
+        data,
+        wallet_password,
+    )
+}
+
+/// [`parse_ewallet_p12`] with every primitive (PBKDF2, AES-CBC, PKCS#12
+/// SHA-1 KDF, 3DES-CBC) asked of `provider`.
+///
+/// # Errors
+/// As [`parse_ewallet_p12`].
+pub fn parse_ewallet_p12_with(
+    provider: &dyn CryptoProvider,
     data: &[u8],
     wallet_password: Option<&str>,
 ) -> Result<WalletContents, WalletError> {
@@ -431,7 +465,7 @@ pub fn parse_ewallet_p12(
             format: P12_WALLET_FILE_NAME,
         });
     };
-    super::pfx::parse_pfx(data, password.as_bytes())
+    super::pfx::parse_pfx(provider, data, password.as_bytes())
 }
 
 /// Extract the raw text of every `ENCRYPTED PRIVATE KEY` PEM block.
@@ -454,7 +488,11 @@ fn extract_encrypted_key_pem_blocks(pem: &[u8]) -> Vec<String> {
 
 /// Decode one `ENCRYPTED PRIVATE KEY` PEM block and decrypt it to plaintext
 /// PKCS#8 `PrivateKeyInfo` DER.
-fn decrypt_encrypted_pem_key(block: &str, password: &str) -> Result<Vec<u8>, WalletError> {
+fn decrypt_encrypted_pem_key(
+    provider: &dyn CryptoProvider,
+    block: &str,
+    password: &str,
+) -> Result<Vec<u8>, WalletError> {
     let (label, doc) = der::Document::from_pem(block)
         .map_err(|e| WalletError::Pem(format!("ENCRYPTED PRIVATE KEY block: {e}")))?;
     if label != "ENCRYPTED PRIVATE KEY" {
@@ -462,7 +500,7 @@ fn decrypt_encrypted_pem_key(block: &str, password: &str) -> Result<Vec<u8>, Wal
             "expected ENCRYPTED PRIVATE KEY PEM label, got {label}"
         )));
     }
-    super::pfx::decrypt_encrypted_private_key_info(doc.as_bytes(), password.as_bytes())
+    super::pfx::decrypt_encrypted_private_key_info(provider, doc.as_bytes(), password.as_bytes())
 }
 
 /// Heuristic: does this PEM buffer use legacy OpenSSL PEM-level encryption?
@@ -498,7 +536,20 @@ pub fn parse_pem_certificates(reader: &mut dyn BufRead) -> Vec<Vec<u8>> {
 /// Returns [`WalletError::FileMissing`] if the file does not exist,
 /// [`WalletError::Io`] on a read error, and parse errors from
 /// [`parse_ewallet_pem`].
+#[cfg(feature = "rustcrypto")]
 pub fn read_ewallet_pem(
+    dir: &Path,
+    wallet_password: Option<&str>,
+) -> Result<WalletContents, WalletError> {
+    read_ewallet_pem_with(&crate::crypto::rustcrypto::RustCrypto, dir, wallet_password)
+}
+
+/// [`read_ewallet_pem`] over `provider`.
+///
+/// # Errors
+/// As [`read_ewallet_pem`].
+pub fn read_ewallet_pem_with(
+    provider: &dyn CryptoProvider,
     dir: &Path,
     wallet_password: Option<&str>,
 ) -> Result<WalletContents, WalletError> {
@@ -507,7 +558,7 @@ pub fn read_ewallet_pem(
         return Err(WalletError::FileMissing(path.display().to_string()));
     }
     let bytes = read_wallet_file(&path)?;
-    parse_ewallet_pem(&bytes, wallet_password)
+    parse_ewallet_pem_with(provider, &bytes, wallet_password)
 }
 
 /// Read and parse `ewallet.p12` from a wallet directory.
@@ -516,7 +567,20 @@ pub fn read_ewallet_pem(
 /// Returns [`WalletError::FileMissing`] if the file does not exist,
 /// [`WalletError::Io`] on a read error, and parse errors from
 /// [`parse_ewallet_p12`].
+#[cfg(feature = "rustcrypto")]
 pub fn read_ewallet_p12(
+    dir: &Path,
+    wallet_password: Option<&str>,
+) -> Result<WalletContents, WalletError> {
+    read_ewallet_p12_with(&crate::crypto::rustcrypto::RustCrypto, dir, wallet_password)
+}
+
+/// [`read_ewallet_p12`] over `provider`.
+///
+/// # Errors
+/// As [`read_ewallet_p12`].
+pub fn read_ewallet_p12_with(
+    provider: &dyn CryptoProvider,
     dir: &Path,
     wallet_password: Option<&str>,
 ) -> Result<WalletContents, WalletError> {
@@ -525,7 +589,7 @@ pub fn read_ewallet_p12(
         return Err(WalletError::FileMissing(path.display().to_string()));
     }
     let bytes = read_wallet_file(&path)?;
-    parse_ewallet_p12(&bytes, wallet_password)
+    parse_ewallet_p12_with(provider, &bytes, wallet_password)
 }
 
 /// Read one wallet file without allowing a configured path to allocate an
@@ -578,6 +642,15 @@ pub(crate) fn ensure_wallet_size(size: usize) -> Result<(), WalletError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::provider::Unreachable;
+
+    fn parse_ewallet_pem(
+        pem: &[u8],
+        wallet_password: Option<&str>,
+    ) -> Result<WalletContents, WalletError> {
+        // Every PEM case here is refused before any crypto runs.
+        parse_ewallet_pem_with(&Unreachable, pem, wallet_password)
+    }
 
     #[test]
     fn resolve_prefers_explicit_location() {

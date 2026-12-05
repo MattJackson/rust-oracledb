@@ -1,3 +1,4 @@
+#![cfg(feature = "rustcrypto")]
 // Assertion-heavy test code intentionally panics on invariant violations.
 #![allow(clippy::unwrap_used)]
 
